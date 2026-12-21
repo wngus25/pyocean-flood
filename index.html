@@ -1,0 +1,928 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>갯벌 밀물 경보기</title>
+<script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; background: #0b1d2e; color: #e6f1fb; }
+  header { padding: 14px 22px; background: #102a43; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+  h1 { margin: 0; font-size: 21px; }
+  h2 { margin: 0 0 10px; font-size: 16px; color: #9fd3f7; }
+  main { padding: 14px 22px; display: grid; gap: 14px; }
+  .conn { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
+  .pill { padding: 4px 10px; border-radius: 999px; background: #334155; }
+  .pill.ok { background: #166534; }
+  .pill.bad { background: #7f1d1d; }
+  input[type=text] { background: #0b1d2e; color: #e6f1fb; border: 1px solid #2c5a80; border-radius: 6px; padding: 6px 8px; width: 210px; }
+  input[type=number] { width: 80px; background: #0b1d2e; color: #e6f1fb; border: 1px solid #2c5a80; border-radius: 6px; padding: 5px; }
+  button { background: #2c7bb6; color: #fff; border: none; border-radius: 8px; padding: 7px 12px; cursor: pointer; font-size: 13px; }
+  button:hover { background: #3a8fd0; }
+  button.warn { background: #b45309; }
+  button.warn:hover { background: #d97706; }
+  label { font-size: 14px; }
+  .banner { border-radius: 12px; padding: 14px 20px; transition: background 0.4s; }
+  .banner .bTitle { font-size: 24px; font-weight: bold; }
+  .banner .bDesc { margin-top: 4px; font-size: 15px; }
+  .st-wait { background: #334155; }
+  .st-safe { background: #14532d; }
+  .st-caution { background: #78350f; }
+  .st-danger { background: #7f1d1d; animation: flash 1s steps(2, start) infinite; }
+  @keyframes flash { 50% { opacity: 0.6; } }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+  .kpi { background: #15324d; border-radius: 10px; padding: 10px; text-align: center; }
+  .kpi small { display: block; color: #94a3b8; font-size: 12px; }
+  .kpi b { font-size: 24px; }
+  .kpi span { font-size: 12px; color: #94a3b8; margin-left: 2px; }
+  .card { background: #15324d; border-radius: 12px; padding: 14px; }
+  .sceneHead { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+  .viewBtns { display: flex; gap: 6px; flex-wrap: wrap; }
+  #sceneWrap { position: relative; width: 100%; height: 460px; border-radius: 10px; overflow: hidden; background: #0b1d2e; }
+  #sceneWrap canvas { display: block; }
+  .hud { position: absolute; left: 10px; top: 10px; background: rgba(0,0,0,0.55); padding: 6px 10px; border-radius: 8px; font-size: 13px; pointer-events: none; line-height: 1.6; }
+  .grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+  .row { margin: 8px 0; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .setRow { display: flex; justify-content: space-between; align-items: center; margin: 7px 0; font-size: 14px; gap: 8px; }
+  .hint { font-size: 12px; color: #94a3b8; line-height: 1.5; }
+  ul#log { list-style: none; padding: 0; margin: 0; max-height: 300px; overflow-y: auto; font-size: 12px; line-height: 1.6; font-family: Consolas, monospace; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🌊 갯벌 밀물 경보기</h1>
+  <div class="conn">
+    <input type="text" id="url" value="ws://localhost:9001">
+    <button id="btnConn">연결</button>
+    <span class="pill bad" id="pBroker">브로커</span>
+    <span class="pill bad" id="pEsp">ESP32</span>
+    <span class="pill bad" id="pSensor">거리센서</span>
+    <span class="pill bad" id="pSoil">토양센서</span>
+  </div>
+</header>
+
+<main>
+  <section id="banner" class="banner st-wait">
+    <div class="bTitle" id="bTitle">대기 중</div>
+    <div class="bDesc" id="bDesc">센서 데이터를 기다리고 있습니다.</div>
+  </section>
+
+  <div class="kpis">
+    <div class="kpi"><small>수위</small><b id="kLevel">--</b><span>cm</span></div>
+    <div class="kpi"><small>상승 속도</small><b id="kRate">--</b><span>cm/분</span></div>
+    <div class="kpi"><small>잠기기까지</small><b id="kEta">--</b></div>
+    <div class="kpi"><small>토양 수분</small><b id="kSoil">--</b><span>%</span></div>
+    <div class="kpi"><small>차단기</small><b id="kGate">--</b></div>
+    <div class="kpi"><small>모드</small><b id="kMode">실제 센서</b></div>
+  </div>
+
+  <section class="card">
+    <div class="sceneHead">
+      <h2>갯벌 해안 3D</h2>
+      <div class="viewBtns">
+        <button data-view="front">정면</button>
+        <button data-view="side">옆에서</button>
+        <button data-view="top">위에서</button>
+        <button data-view="follow">체험객 시점</button>
+      </div>
+    </div>
+    <div id="sceneWrap"><div class="hud" id="sceneHud"></div></div>
+    <p class="hint">드래그: 회전 · 휠: 확대/축소 · 방향키 또는 WASD: 체험객 걷기 (위험 상태에서는 자동으로 대피 장소로 이동)</p>
+  </section>
+
+  <div class="grid3">
+    <section class="card">
+      <h2>제어</h2>
+      <div class="row"><label><input type="checkbox" id="simMode"> 밀물·썰물 시뮬레이션 (4분 주기)</label></div>
+      <p class="hint" id="simNote"></p>
+      <div class="row">
+        <button id="btnMute">부저 음소거</button>
+        <span class="hint" id="muteState">부저 켜짐</span>
+      </div>
+      <div class="row">
+        <button data-gate="90">차단기 열기</button>
+        <button data-gate="0" class="warn">차단기 닫기</button>
+      </div>
+      <div class="row"><label><input type="checkbox" id="autoGate" checked> 위험 시 차단기 자동 닫기 / 안전 시 열기</label></div>
+      <div class="row">
+        <button id="btnCalib">빈 수조 보정 (바닥 거리 맞추기)</button>
+        <button id="btnCsv">기록 CSV 저장</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>설정 <span class="hint">(자동 저장)</span></h2>
+      <div class="setRow"><span>바닥 거리 (수위 0cm일 때 센서~바닥, cm)</span><input type="number" id="sMount" min="10" max="400"></div>
+      <div class="setRow"><span>위험 수위 (cm)</span><input type="number" id="sDanger" min="1" max="400"></div>
+      <div class="setRow"><span>주의 수위 (cm)</span><input type="number" id="sCaution" min="1" max="400"></div>
+      <div class="setRow"><span>대피 여유 시간 (분)</span><input type="number" id="sEscape" min="1" max="60"></div>
+      <div class="setRow"><span>토양 물 감지 기준 (%)</span><input type="number" id="sSoil" min="1" max="100"></div>
+      <p class="hint">위험 수위는 주의 수위보다 커야 합니다. 상태는 올라갈 때 즉시, 내려갈 때는 3초 연속 확인 후 바뀝니다.</p>
+    </section>
+
+    <section class="card">
+      <h2>이벤트 기록</h2>
+      <ul id="log"></ul>
+    </section>
+  </div>
+</main>
+
+<script>
+// ===================== 설정 =====================
+const $ = id => document.getElementById(id);
+const DEF = { brokerUrl: 'ws://localhost:9001', mount: 200, danger: 150, caution: 110, escapeMin: 5, soilWet: 60, autoGate: true };
+const KEY = 'mudflatAlert.v1';
+let S = Object.assign({}, DEF);
+try { S = Object.assign({}, DEF, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
+
+const RANK = { wait: -1, safe: 0, caution: 1, danger: 2 };
+const LABEL = { wait: '대기', safe: '안전', caution: '주의', danger: '위험' };
+const STATE_EN = { wait: 'WAIT', safe: 'SAFE', caution: 'CAUTION', danger: 'DANGER' };
+const REFUGE = { x: 50, z: 26 };
+
+function saveSettings() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
+function clampNum(v, lo, hi, fallback) { v = Number(v); return isFinite(v) ? Math.max(lo, Math.min(hi, v)) : fallback; }
+
+function loadSettingsToUI() {
+  $('url').value = S.brokerUrl;
+  $('sMount').value = S.mount;
+  $('sDanger').value = S.danger;
+  $('sCaution').value = S.caution;
+  $('sEscape').value = S.escapeMin;
+  $('sSoil').value = S.soilWet;
+  $('autoGate').checked = S.autoGate;
+}
+
+function readSettingsFromUI() {
+  S.brokerUrl = $('url').value.trim() || DEF.brokerUrl;
+  S.mount = clampNum($('sMount').value, 10, 400, DEF.mount);
+  S.danger = clampNum($('sDanger').value, 1, 400, DEF.danger);
+  S.caution = clampNum($('sCaution').value, 1, 400, DEF.caution);
+  S.escapeMin = clampNum($('sEscape').value, 1, 60, DEF.escapeMin);
+  S.soilWet = clampNum($('sSoil').value, 1, 100, DEF.soilWet);
+  S.autoGate = $('autoGate').checked;
+  if (S.caution >= S.danger) addLog('⚠ 주의 수위가 위험 수위보다 크거나 같습니다. 설정을 확인하세요.');
+  saveSettings();
+}
+
+// ===================== 상태 =====================
+let client = null, connected = false;
+let lastUltra = 0, lastSoil = 0, lastServo = 0, lastEspSeen = 0;
+let espOnline = false;
+let distBuf = [];          // {t, d}
+let soil = null;
+let actualGate = null;     // 차단기 실제 각도 (ESP32 echo)
+let barrierCmd = null, barrierCmdAt = 0, gateWarned = false;
+let simMode = false, simStart = Date.now();
+let history = [];          // {t, level}
+let records = [];
+let curState = 'wait', lowCount = 0, muted = false;
+let alarmTimer = null, audioCtx = null;
+let lastOledText = '', lastOledAt = 0;
+let lastReason = '센서 데이터를 기다리고 있습니다.';
+let lastLevel = null, lastRate = null, lastEta = null, lastSoilVal = null, lastFresh = false;
+
+const now = () => Date.now();
+
+function addLog(msg) {
+  const li = document.createElement('li');
+  const d = new Date();
+  li.textContent = d.toTimeString().slice(0, 8) + '  ' + msg;
+  const ul = $('log');
+  ul.prepend(li);
+  while (ul.children.length > 80) ul.lastChild.remove();
+}
+
+function pub(topic, msg) {
+  if (!client || !connected) return false;
+  client.publish(topic, typeof msg === 'string' ? msg : JSON.stringify(msg));
+  return true;
+}
+
+// ===================== MQTT =====================
+function connect() {
+  if (client) {
+    client.end(true);
+    client = null;
+    connected = false;
+    addLog('연결 종료');
+    renderPills();
+    $('btnConn').textContent = '연결';
+    return;
+  }
+  readSettingsFromUI();
+  client = mqtt.connect(S.brokerUrl, { clean: true, connectTimeout: 5000, reconnectPeriod: 3000 });
+  $('btnConn').textContent = '끊기';
+
+  client.on('connect', () => {
+    connected = true;
+    addLog('브로커 연결됨');
+    client.subscribe(['esp32/sensor/#', 'esp32/status']);
+    client.publish('esp32/control/request', '1');
+    renderPills();
+  });
+
+  client.on('message', (topic, payload) => {
+    let data;
+    try { data = JSON.parse(payload.toString()); } catch (e) { data = payload.toString(); }
+    if (topic.startsWith('esp32/')) lastEspSeen = now();
+
+    if (topic === 'esp32/sensor/ultrasonic') {
+      const d = Number(data && data.distance);
+      if (isFinite(d) && d > 0 && d < S.mount + 100) {
+        distBuf.push({ t: now(), d });
+        if (distBuf.length > 20) distBuf.shift();
+        lastUltra = now();
+      }
+    } else if (topic === 'esp32/sensor/soil') {
+      const p = Number(data && data.percent);
+      if (isFinite(p)) { soil = p; lastSoil = now(); }
+    } else if (topic === 'esp32/sensor/servo') {
+      const a = Number(data && data.angle);
+      if (isFinite(a)) { actualGate = a; lastServo = now(); }
+    } else if (topic === 'esp32/status') {
+      const on = !!(data && data.status === 'online');
+      if (on !== espOnline) addLog('ESP32 ' + (on ? '온라인' : '오프라인'));
+      espOnline = on;
+    }
+  });
+
+  client.on('close', () => { connected = false; renderPills(); });
+  client.on('error', e => addLog('오류: ' + e.message));
+}
+
+// ===================== 수위 계산 =====================
+function realLevel() {
+  if (!distBuf.length) return null;
+  const sorted = distBuf.slice(-5).map(x => x.d).sort((a, b) => a - b);
+  const med = sorted[Math.floor(sorted.length / 2)];
+  return Math.max(0, Math.min(S.mount * 1.2, S.mount - med));
+}
+
+function simLevel() {
+  const T = 240000;                                  // 4분 주기
+  const ph = ((now() - simStart) % T) / T;
+  return S.mount * 0.475 * (1 - Math.cos(2 * Math.PI * ph));
+}
+
+// 최근 30초 수위 변화를 선형 회귀로 구한 상승 속도 (cm/분)
+function rateCmPerMin() {
+  const t = now();
+  const pts = history.filter(p => t - p.t <= 30000);
+  if (pts.length < 4 || pts[pts.length - 1].t - pts[0].t < 10000) return null;
+  const n = pts.length;
+  let sx = 0, sy = 0, sxx = 0, sxy = 0;
+  pts.forEach(p => {
+    const x = (p.t - t) / 60000, y = p.level;
+    sx += x; sy += y; sxx += x * x; sxy += x * y;
+  });
+  const den = n * sxx - sx * sx;
+  if (Math.abs(den) < 1e-9) return null;
+  return (n * sxy - sx * sy) / den;
+}
+
+function etaMin(level, rate) {
+  if (level === null) return null;
+  if (level >= S.danger) return 0;
+  if (rate === null || rate <= 0.2) return Infinity;
+  return (S.danger - level) / rate;
+}
+
+function etaText(eta) {
+  if (eta === null) return '--';
+  if (eta === Infinity) return '여유';
+  if (eta === 0) return '도달';
+  return eta < 1 ? '1분 미만' : Math.round(eta) + '분';
+}
+
+// ===================== 판단 =====================
+function rawState(level, eta, soilWet, fresh) {
+  if (level === null) return { s: 'wait', why: '센서 데이터를 기다리고 있습니다.' };
+  if (level >= S.danger) return { s: 'danger', why: `수위 ${level.toFixed(0)}cm, 위험 수위에 도달` };
+  if (soilWet) return { s: 'danger', why: '토양 센서가 물을 감지' };
+  if (!fresh) return { s: 'caution', why: '거리 센서 응답이 없습니다. 현장을 직접 확인하세요.' };
+  if (eta <= S.escapeMin) return { s: 'caution', why: `잠기기까지 약 ${etaText(eta)} 남음, 대피를 준비하세요` };
+  if (level >= S.caution) return { s: 'caution', why: `수위 ${level.toFixed(0)}cm, 주의 수위 도달` };
+  return { s: 'safe', why: '기준선 아래에서 안정적입니다.' };
+}
+
+// 올라갈 때는 즉시, 내려갈 때는 3번 연속 확인 후 반영
+function judge(raw) {
+  if (RANK[raw] >= RANK[curState]) { lowCount = 0; return raw; }
+  lowCount++;
+  if (lowCount >= 3) { lowCount = 0; return raw; }
+  return curState;
+}
+
+function tick() {
+  const fresh = simMode || now() - lastUltra < 5000;
+  const level = simMode ? simLevel() : realLevel();
+  if (level !== null) history.push({ t: now(), level });
+  const cutoff = now() - 600000;
+  while (history.length && history[0].t < cutoff) history.shift();
+
+  const rate = level === null ? null : rateCmPerMin();
+  const eta = etaMin(level, rate);
+  const soilVal = simMode
+    ? (level !== null && level >= S.danger * 0.9 ? 80 : 20)
+    : (now() - lastSoil < 5000 ? soil : null);
+  const soilWet = soilVal !== null && soilVal >= S.soilWet;
+
+  const res = rawState(level, eta, soilWet, fresh);
+  const next = judge(res.s);
+  if (next !== curState) {
+    const prev = curState;
+    curState = next;
+    onTransition(prev, next);
+  }
+  lastReason = res.why;
+  lastLevel = level; lastRate = rate; lastEta = eta; lastSoilVal = soilVal; lastFresh = fresh;
+
+  checkGateMismatch();
+  renderAll();
+  pushOled();
+  publishGrid();
+  records.push({ time: new Date().toISOString(), level, rate, eta, state: curState, soil: soilVal, gate: barrierCmd });
+  if (records.length > 7200) records.shift();
+}
+
+// ===================== 동작 =====================
+function onTransition(prev, next) {
+  addLog(`상태 변경: ${LABEL[prev]} → ${LABEL[next]}`);
+  if (next === 'caution' && prev !== 'danger') buzzOnce(300);
+  if (next === 'danger') {
+    muted = false;
+    startAlarm();
+    visitor.escaping = true;
+    if (S.autoGate) sendGate(0, '위험 자동');
+  }
+  if (prev === 'danger' && next !== 'danger') {
+    stopAlarm();
+    muted = false;
+    visitor.escaping = false;
+    updateMuteUI();
+  }
+  if (next === 'safe' && prev !== 'wait' && S.autoGate) sendGate(90, '안전 자동');
+}
+
+function buzzOnce(ms) { pub('esp32/control/buzzer', { duration: ms }); }
+
+function beep() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = 880; g.gain.value = 0.06;
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + 0.3);
+  } catch (e) {}
+}
+
+function startAlarm() {
+  stopAlarm();
+  if (!muted) { buzzOnce(600); beep(); }
+  alarmTimer = setInterval(() => {
+    if (curState !== 'danger' || muted) return;
+    buzzOnce(500);
+    beep();
+  }, 2000);
+}
+
+function stopAlarm() { clearInterval(alarmTimer); alarmTimer = null; }
+
+function updateMuteUI() {
+  $('btnMute').textContent = muted ? '부저 음소거 해제' : '부저 음소거';
+  $('muteState').textContent = muted ? '부저 음소거 중' : '부저 켜짐';
+}
+
+function sendGate(angle, reason) {
+  barrierCmd = angle;
+  barrierCmdAt = now();
+  gateWarned = false;
+  const ok = pub('esp32/control/servo', { angle });
+  addLog(`차단기 ${angle >= 45 ? '열기' : '닫기'} (${reason})${ok ? '' : ' · 연결 안 됨, 3D만 반영'}`);
+}
+
+function checkGateMismatch() {
+  if (barrierCmd === null || actualGate === null || gateWarned) return;
+  if (now() - lastServo < 5000 && now() - barrierCmdAt > 5000 && Math.abs(actualGate - barrierCmd) > 15) {
+    gateWarned = true;
+    addLog(`⚠ 차단기 응답 불일치: 명령 ${barrierCmd}°, 실제 ${actualGate}°`);
+  }
+}
+
+function gateText() {
+  const ang = actualGate !== null && now() - lastServo < 5000 ? actualGate : barrierCmd;
+  if (ang === null) return '--';
+  return (ang >= 45 ? '열림' : '닫힘') + ' ' + Math.round(ang) + '°';
+}
+
+function gateEN() {
+  const ang = actualGate !== null && now() - lastServo < 5000 ? actualGate : barrierCmd;
+  if (ang === null) return '--';
+  return ang >= 45 ? 'OPEN' : 'CLOSED';
+}
+
+// ===================== 화면 갱신 =====================
+function renderPills() {
+  const setPill = (id, ok, text) => {
+    const el = $(id);
+    el.className = 'pill ' + (ok ? 'ok' : 'bad');
+    el.textContent = text;
+  };
+  setPill('pBroker', connected, connected ? '브로커 ✓' : '브로커 ✕');
+  setPill('pEsp', espOnline, espOnline ? 'ESP32 ✓' : 'ESP32 ✕');
+  setPill('pSensor', simMode || now() - lastUltra < 5000, simMode || now() - lastUltra < 5000 ? '거리센서 ✓' : '거리센서 ✕');
+  setPill('pSoil', now() - lastSoil < 5000, now() - lastSoil < 5000 ? '토양센서 ✓' : '토양센서 ✕');
+}
+
+function renderAll() {
+  renderPills();
+  const lv = lastLevel === null ? null : lastLevel.toFixed(0);
+  const banner = $('banner');
+  banner.className = 'banner st-' + curState;
+  const titles = { wait: '대기 중', safe: '✅ 안전', caution: '⚠ 주의', danger: '🚨 위험' };
+  $('bTitle').textContent = titles[curState];
+  let desc = lastReason;
+  if (lv !== null && curState !== 'wait') desc = `수위 ${lv}cm · ${lastReason}`;
+  if (curState === 'danger') desc += ' 즉시 대피하세요.';
+  $('bDesc').textContent = desc;
+
+  $('kLevel').textContent = lv === null ? '--' : lv;
+  $('kRate').textContent = lastRate === null ? '--' : lastRate.toFixed(1);
+  $('kEta').textContent = etaText(lastEta);
+  $('kSoil').textContent = lastSoilVal === null ? '--' : Math.round(lastSoilVal);
+  $('kGate').textContent = gateText();
+  $('kMode').textContent = simMode ? '시뮬레이션' : '실제 센서';
+
+  if (simMode) {
+    const sec = Math.floor(((now() - simStart) % 240000) / 1000);
+    $('simNote').textContent = `시뮬레이션 ${sec}초 / 240초 · ${connected ? '연결된 ESP32 장치도 함께 움직입니다' : '장치 미연결, 화면만 동작'}`;
+  } else {
+    $('simNote').textContent = '실제 초음파 값으로 판단합니다. 센서 없이 보려면 체크하세요.';
+  }
+}
+
+function pushOled() {
+  const lv = lastLevel === null ? '--' : lastLevel.toFixed(0);
+  const rate = lastRate === null ? '--' : lastRate.toFixed(1);
+  const etaEN = lastEta === null ? '--' : lastEta === Infinity ? 'NONE' : lastEta === 0 ? 'NOW' : (lastEta < 1 ? '<1' : Math.round(lastEta)) + ' MIN';
+  const lines = [
+    `STATE ${STATE_EN[curState]}`,
+    `LVL ${lv}cm UP ${rate}`,
+    `ETA ${etaEN}`,
+    `GATE ${gateEN()}`,
+  ];
+  const text = lines.join('|');
+  if (text === lastOledText && now() - lastOledAt < 5000) return;
+  lastOledText = text;
+  lastOledAt = now();
+  pub('esp32/control/oled', { line1: lines[0], line2: lines[1], line3: lines[2], line4: lines[3] });
+}
+
+// 8x8 NeoPixel: 열 하나가 약 4초 간격 수위 한 개를 나타내는 막대 그래프
+function publishGrid() {
+  if (now() - publishGrid.last < 1000) return;
+  publishGrid.last = now();
+  const pixels = [];
+  const colsLevel = [];
+  for (let c = 0; c < 8; c++) colsLevel.push(sampleAt(now() - (7 - c) * 4000));
+  const dangerH = Math.round((S.danger / S.mount) * 8);
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const L = colsLevel[c];
+      let px = { r: 0, g: 0, b: 0 };
+      if (L !== null) {
+        const h = Math.max(0, Math.min(8, Math.round((L / S.mount) * 8)));
+        const color = L >= S.danger ? [255, 40, 40] : L >= S.caution ? [255, 170, 0] : [40, 220, 90];
+        if (r >= 8 - h) px = { r: color[0] / 2, g: color[1] / 2, b: color[2] / 2 };
+        else if (r === 8 - dangerH) px = { r: 60, g: 60, b: 60 };
+      } else if (r === 8 - dangerH) {
+        px = { r: 60, g: 60, b: 60 };
+      }
+      pixels.push(px);
+    }
+  }
+  pub('esp32/control/neopixel/grid', { pixels });
+}
+publishGrid.last = 0;
+
+function sampleAt(t) {
+  let best = null;
+  history.forEach(p => {
+    if (Math.abs(p.t - t) < 3000 && (best === null || Math.abs(p.t - t) < Math.abs(best.t - t))) best = p;
+  });
+  return best ? best.level : null;
+}
+
+// ===================== 3D 장면 =====================
+let scene, camera, renderer, sceneWrap;
+let terrainMesh, waterMesh, waterBase = null;
+let sensorBeam, sensorHead, barrierGroup, armMesh, beaconLamp, beaconLight;
+let signCanvas, signCtx, signTex, signMesh, signKey = '';
+let waterCur = -3.5, barrierRad = 0;
+const view = { yaw: 0, pitch: 0.3, dist: 120, target: new THREE.Vector3(0, 2, -10), follow: false };
+const visitor = { x: 0, z: -22, escaping: false, group: null, legL: null, legR: null, phase: 0, moving: false };
+
+function heightAt(x, z) {
+  if (z >= 10) {
+    if (x >= 36 && x <= 64 && z >= 12 && z <= 30) return 4;   // 대피 장소 단
+    if (x >= 36 && x <= 64 && z >= 10 && z < 12) return 3;    // 계단
+    return 2;                                               // 육지
+  }
+  const t = Math.max(0, Math.min(1, (z + 60) / 70));
+  return -6 + t * 7 + 0.25 * Math.sin(x * 0.12) * Math.cos(z * 0.09);
+}
+
+// 수위(cm) -> 장면 물 높이
+function sceneWaterY(level) {
+  if (level === null) return -3.5;
+  const f = Math.max(0, Math.min(1, level / S.mount));
+  return -3.5 + f * 4.8;
+}
+
+function buildScene() {
+  sceneWrap = $('sceneWrap');
+  scene = new THREE.Scene();
+  const fogColor = 0xc7d3dc;
+  scene.background = new THREE.Color(fogColor);
+  scene.fog = new THREE.Fog(fogColor, 140, 340);
+
+  camera = new THREE.PerspectiveCamera(50, 1, 0.1, 1000);
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  sceneWrap.insertBefore(renderer.domElement, sceneWrap.firstChild);
+
+  scene.add(new THREE.HemisphereLight(0xe7efF5, 0x6b5e4a, 0.7));
+  const sun = new THREE.DirectionalLight(0xffffff, 0.7);
+  sun.position.set(60, 120, 40);
+  scene.add(sun);
+
+  // 갯벌과 육지 지형
+  const tg = new THREE.PlaneGeometry(240, 170, 120, 85);
+  tg.rotateX(-Math.PI / 2);
+  const pos = tg.attributes.position;
+  const colors = new Float32Array(pos.count * 3);
+  const cMudDark = new THREE.Color('#4a4336'), cMudLight = new THREE.Color('#a79d86');
+  const cLand = new THREE.Color('#8c939c'), tmp = new THREE.Color();
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), z = pos.getZ(i);
+    const h = heightAt(x, z);
+    pos.setY(i, h);
+    if (z >= 10) tmp.copy(cLand);
+    else tmp.copy(cMudDark).lerp(cMudLight, Math.max(0, Math.min(1, (h + 6) / 8)));
+    const jitter = 0.94 + 0.06 * Math.sin(x * 1.7 + z * 2.3);
+    colors[i * 3] = tmp.r * jitter; colors[i * 3 + 1] = tmp.g * jitter; colors[i * 3 + 2] = tmp.b * jitter;
+  }
+  tg.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  tg.computeVertexNormals();
+  terrainMesh = new THREE.Mesh(tg, new THREE.MeshLambertMaterial({ vertexColors: true }));
+  scene.add(terrainMesh);
+
+  // 바다 (물 높이에 맞춰 움직임)
+  const wg = new THREE.PlaneGeometry(500, 500, 80, 80);
+  wg.rotateX(-Math.PI / 2);
+  waterBase = Float32Array.from(wg.attributes.position.array);
+  waterMesh = new THREE.Mesh(wg, new THREE.MeshLambertMaterial({ color: 0x2b7a95 }));
+  scene.add(waterMesh);
+
+  // 수위 센서 기둥 (갯벌 위)
+  const sx = -10, sz = -12;
+  const baseY = heightAt(sx, sz);
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.25, 14, 8), new THREE.MeshLambertMaterial({ color: 0x1e293b }));
+  pole.position.set(sx, baseY + 7, sz);
+  scene.add(pole);
+  sensorHead = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.8, 1.6), new THREE.MeshLambertMaterial({ color: 0x334155 }));
+  sensorHead.position.set(sx, baseY + 14.2, sz);
+  scene.add(sensorHead);
+  sensorBeam = new THREE.Mesh(new THREE.BoxGeometry(0.15, 1, 0.15), new THREE.MeshBasicMaterial({ color: 0xfde047 }));
+  sensorBeam.position.set(sx, 0, sz);
+  scene.add(sensorBeam);
+
+  // 차단기 (육지 입구)
+  barrierGroup = new THREE.Group();
+  barrierGroup.position.set(-30, 3.2, 12);
+  const post = new THREE.Mesh(new THREE.BoxGeometry(1.2, 3, 1.2), new THREE.MeshLambertMaterial({ color: 0x64748b }));
+  post.position.y = -1.5;
+  barrierGroup.add(post);
+  armMesh = new THREE.Mesh(new THREE.BoxGeometry(16, 0.6, 0.6), new THREE.MeshLambertMaterial({ color: 0xdc2626 }));
+  armMesh.position.set(8, 0, 0);
+  barrierGroup.add(armMesh);
+  scene.add(barrierGroup);
+
+  // 경광등
+  const bpole = new THREE.Mesh(new THREE.BoxGeometry(0.6, 9, 0.6), new THREE.MeshLambertMaterial({ color: 0x334155 }));
+  bpole.position.set(-38, 6.5, 10);
+  scene.add(bpole);
+  beaconLamp = new THREE.Mesh(new THREE.BoxGeometry(2, 1.4, 2), new THREE.MeshLambertMaterial({ color: 0x555555, emissive: 0x000000 }));
+  beaconLamp.position.set(-38, 11.5, 10);
+  scene.add(beaconLamp);
+  beaconLight = new THREE.PointLight(0xff3333, 0, 30);
+  beaconLight.position.set(-38, 12, 10);
+  scene.add(beaconLight);
+
+  // 전광판
+  signCanvas = document.createElement('canvas');
+  signCanvas.width = 512; signCanvas.height = 256;
+  signCtx = signCanvas.getContext('2d');
+  signTex = new THREE.CanvasTexture(signCanvas);
+  signMesh = new THREE.Mesh(new THREE.PlaneGeometry(20, 10), new THREE.MeshBasicMaterial({ map: signTex }));
+  signMesh.position.set(22, 9, 15);
+  scene.add(signMesh);
+  const sPole = new THREE.Mesh(new THREE.BoxGeometry(0.5, 6, 0.5), new THREE.MeshLambertMaterial({ color: 0x334155 }));
+  sPole.position.set(22, 3, 15);
+  scene.add(sPole);
+
+  // 대피 장소 표시 (단 위 깃발)
+  const flag = new THREE.Mesh(new THREE.BoxGeometry(0.4, 6, 0.4), new THREE.MeshLambertMaterial({ color: 0x64748b }));
+  flag.position.set(REFUGE.x, 7, REFUGE.z);
+  scene.add(flag);
+  const flagCloth = new THREE.Mesh(new THREE.BoxGeometry(3, 1.6, 0.2), new THREE.MeshLambertMaterial({ color: 0x16a34a }));
+  flagCloth.position.set(REFUGE.x + 1.6, 9.6, REFUGE.z);
+  scene.add(flagCloth);
+
+  // 체험객
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 1.0, 3.6, 10), new THREE.MeshLambertMaterial({ color: 0xf97316 }));
+  body.position.y = 4.8;
+  g.add(body);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(1.0, 12, 10), new THREE.MeshLambertMaterial({ color: 0xfcd9b6 }));
+  head.position.y = 7.8;
+  g.add(head);
+  const legs = [-0.45, 0.45].map(x => {
+    const leg = new THREE.Group();
+    leg.position.set(x, 3, 0);
+    const box = new THREE.Mesh(new THREE.BoxGeometry(0.6, 3, 0.6), new THREE.MeshLambertMaterial({ color: 0x1e3a8a }));
+    box.position.y = -1.5;
+    leg.add(box);
+    g.add(leg);
+    return leg;
+  });
+  visitor.legL = legs[0]; visitor.legR = legs[1];
+  g.scale.setScalar(0.5);
+  visitor.group = g;
+  scene.add(g);
+
+  // 카메라 조작
+  renderer.domElement.addEventListener('mousedown', e => { drag = true; lastMX = e.clientX; lastMY = e.clientY; });
+  window.addEventListener('mouseup', () => { drag = false; });
+  window.addEventListener('mousemove', e => {
+    if (!drag) return;
+    view.yaw -= (e.clientX - lastMX) * 0.005;
+    view.pitch = Math.max(0.08, Math.min(1.45, view.pitch + (e.clientY - lastMY) * 0.004));
+    lastMX = e.clientX; lastMY = e.clientY;
+    view.follow = false;
+  });
+  renderer.domElement.addEventListener('wheel', e => {
+    e.preventDefault();
+    view.dist = Math.max(20, Math.min(260, view.dist * (1 + e.deltaY * 0.001)));
+  }, { passive: false });
+
+  window.addEventListener('resize', resize);
+  resize();
+  requestAnimationFrame(frame);
+}
+
+let drag = false, lastMX = 0, lastMY = 0;
+
+function resize() {
+  const w = sceneWrap.clientWidth, h = sceneWrap.clientHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+
+const keys = {};
+window.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT') return;
+  keys[e.code] = true;
+  if (e.code.startsWith('Arrow')) e.preventDefault();
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+function setView(name) {
+  view.follow = false;
+  if (name === 'front') { view.yaw = 0; view.pitch = 0.3; view.dist = 120; view.target.set(0, 2, -10); }
+  if (name === 'side') { view.yaw = 1.1; view.pitch = 0.25; view.dist = 110; view.target.set(0, 2, -10); }
+  if (name === 'top') { view.yaw = 0; view.pitch = 1.25; view.dist = 150; view.target.set(0, 0, -10); }
+  if (name === 'follow') { view.follow = true; view.yaw = 0; view.pitch = 0.4; view.dist = 28; }
+}
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+function updateVisitor(dt) {
+  let vx = 0, vz = 0;
+  if (visitor.escaping) {
+    const dx = REFUGE.x - visitor.x, dz = REFUGE.z - visitor.z, d = Math.hypot(dx, dz);
+    if (d < 1.5) {
+      visitor.escaping = false;
+      addLog('체험객 대피 장소 도착');
+    } else { vx = dx / d; vz = dz / d; }
+  } else {
+    if (keys.ArrowLeft || keys.KeyA) vx -= 1;
+    if (keys.ArrowRight || keys.KeyD) vx += 1;
+    if (keys.ArrowUp || keys.KeyW) vz -= 1;
+    if (keys.ArrowDown || keys.KeyS) vz += 1;
+    const m = Math.hypot(vx, vz);
+    if (m > 0) { vx /= m; vz /= m; }
+  }
+  const sp = visitor.escaping ? 6 : 5;
+  visitor.x = clamp(visitor.x + vx * sp * dt, -100, 100);
+  visitor.z = clamp(visitor.z + vz * sp * dt, -58, 30);
+  visitor.moving = vx !== 0 || vz !== 0;
+  if (visitor.moving) {
+    visitor.phase += dt * 8;
+    visitor.group.rotation.y = Math.atan2(vx, vz);
+  }
+  const sw = visitor.moving ? Math.sin(visitor.phase) * 0.6 : 0;
+  visitor.legL.rotation.x = sw;
+  visitor.legR.rotation.x = -sw;
+
+  const gy = heightAt(visitor.x, visitor.z);
+  visitor.group.position.set(visitor.x, gy, visitor.z);
+
+  let status;
+  if (visitor.escaping) status = '대피 이동 중';
+  else if (Math.hypot(REFUGE.x - visitor.x, REFUGE.z - visitor.z) < 2) status = '대피 장소';
+  else if (waterCur > gy + 0.6) status = '물에 잠김 (위험)';
+  else status = '갯벌 위';
+  return status;
+}
+
+function updateWater(t) {
+  const arr = waterMesh.geometry.attributes.position;
+  for (let i = 0; i < arr.count; i++) {
+    const x = waterBase[i * 3], z = waterBase[i * 3 + 2];
+    const wave = (curState === 'danger' ? 0.14 : 0.07) * Math.sin(x * 0.15 + t * 1.2) * Math.cos(z * 0.12 + t * 0.9);
+    arr.setY(i, waterCur + wave);
+  }
+  arr.needsUpdate = true;
+}
+
+function updateBeacon(t) {
+  const colors = { wait: 0x666666, safe: 0x22c55e, caution: 0xf59e0b, danger: 0xef4444 };
+  const col = colors[curState];
+  let on = true, freq = 0;
+  if (curState === 'caution') freq = 1;
+  if (curState === 'danger') freq = 4;
+  if (freq > 0) on = Math.floor(t * freq * 2) % 2 === 0;
+  const c = new THREE.Color(col);
+  beaconLamp.material.color.copy(on ? c : new THREE.Color(0x333333));
+  beaconLamp.material.emissive.copy(on && curState !== 'wait' ? c : new THREE.Color(0));
+  beaconLight.color.copy(c);
+  beaconLight.intensity = on && (curState === 'caution' || curState === 'danger') ? 2.5 : 0;
+}
+
+function updateBarrier(dt) {
+  const ang = actualGate !== null && now() - lastServo < 5000 ? actualGate : (barrierCmd !== null ? barrierCmd : 0);
+  const target = (ang / 90) * (Math.PI / 2);
+  barrierRad += (target - barrierRad) * Math.min(1, dt * 4);
+  barrierGroup.rotation.z = barrierRad;
+  armMesh.material.color.set(ang >= 45 ? 0x22c55e : 0xdc2626);
+}
+
+function updateSign() {
+  const lv = lastLevel === null ? '--' : lastLevel.toFixed(0);
+  const eta = etaText(lastEta);
+  const key = [curState, lv, eta, gateText()].join('|');
+  if (key === signKey) return;
+  signKey = key;
+  const c = signCtx;
+  const colors = { wait: '#475569', safe: '#15803d', caution: '#b45309', danger: '#b91c1c' };
+  c.fillStyle = '#0b1d2e';
+  c.fillRect(0, 0, 512, 256);
+  c.fillStyle = colors[curState];
+  c.fillRect(0, 0, 512, 80);
+  c.fillStyle = '#ffffff';
+  c.font = 'bold 44px "Malgun Gothic", sans-serif';
+  c.textAlign = 'center';
+  const titles = { wait: '대기', safe: '안전', caution: '주의', danger: '위험' };
+  c.fillText(titles[curState], 256, 60);
+  c.font = '30px "Malgun Gothic", sans-serif';
+  c.fillStyle = '#e6f1fb';
+  c.fillText('수위 ' + lv + ' cm', 256, 130);
+  c.fillText('잠기기까지 ' + eta, 256, 175);
+  c.fillText('차단기 ' + gateText(), 256, 220);
+  signTex.needsUpdate = true;
+}
+
+function updateCamera() {
+  if (view.follow) view.target.set(visitor.x, 2, visitor.z);
+  const h = view.dist * Math.cos(view.pitch);
+  const dy = view.dist * Math.sin(view.pitch);
+  camera.position.set(
+    view.target.x + h * Math.sin(view.yaw),
+    view.target.y + dy,
+    view.target.z + h * Math.cos(view.yaw)
+  );
+  camera.lookAt(view.target);
+}
+
+let lastFrame = performance.now(), hudText = '';
+function frame(ts) {
+  const dt = Math.min(0.05, (ts - lastFrame) / 1000);
+  lastFrame = ts;
+  const t = ts / 1000;
+
+  // 수위 변화 부드럽게 따라가기
+  const tgtWater = sceneWaterY(lastLevel);
+  waterCur += (tgtWater - waterCur) * Math.min(1, dt * 2);
+
+  const vStatus = updateVisitor(dt);
+  updateWater(t);
+  updateBarrier(dt);
+  updateBeacon(t);
+  updateSign();
+
+  // 센서 빔 길이를 수면까지로 맞춤
+  const sensorY = sensorHead.position.y;
+  const beamLen = Math.max(0.1, sensorY - waterCur);
+  sensorBeam.scale.y = beamLen;
+  sensorBeam.position.y = waterCur + beamLen / 2;
+
+  // 경보 때 배경을 붉게
+  const bgTarget = new THREE.Color(curState === 'danger' ? 0xb8928c : 0xc7d3dc);
+  scene.background.lerp(bgTarget, Math.min(1, dt * 2));
+  scene.fog.color.copy(scene.background);
+
+  updateCamera();
+  renderer.render(scene, camera);
+
+  const txt = `상태: ${LABEL[curState]} · 수위 ${lastLevel === null ? '--' : lastLevel.toFixed(0)}cm\n체험객: ${vStatus}`;
+  if (txt !== hudText) {
+    hudText = txt;
+    $('sceneHud').innerHTML = txt.split('\n').map(s => s.replace(/</g, '&lt;')).join('<br>');
+  }
+  requestAnimationFrame(frame);
+}
+
+// ===================== 이벤트 =====================
+function bindUI() {
+  $('btnConn').addEventListener('click', connect);
+
+  ['sMount', 'sDanger', 'sCaution', 'sEscape', 'sSoil', 'autoGate', 'url'].forEach(id =>
+    $(id).addEventListener('change', readSettingsFromUI));
+
+  $('simMode').addEventListener('change', e => {
+    simMode = e.target.checked;
+    simStart = now();
+    history = [];
+    addLog(simMode ? '시뮬레이션 시작 (4분 주기)' : '시뮬레이션 끝, 실제 센서 모드');
+  });
+
+  $('btnMute').addEventListener('click', () => {
+    muted = !muted;
+    if (!muted && curState === 'danger') buzzOnce(500);
+    updateMuteUI();
+    addLog(muted ? '부저 음소거' : '부저 음소거 해제');
+  });
+
+  document.querySelectorAll('[data-gate]').forEach(b =>
+    b.addEventListener('click', () => sendGate(Number(b.dataset.gate), '수동')));
+
+  document.querySelectorAll('[data-view]').forEach(b =>
+    b.addEventListener('click', () => setView(b.dataset.view)));
+
+  $('btnCalib').addEventListener('click', () => {
+    if (simMode) { addLog('시뮬레이션 중에는 보정할 수 없습니다.'); return; }
+    if (distBuf.length < 3) { addLog('보정 실패: 거리 센서 값이 부족합니다.'); return; }
+    const sorted = distBuf.slice(-5).map(x => x.d).sort((a, b) => a - b);
+    const med = Math.round(sorted[Math.floor(sorted.length / 2)]);
+    S.mount = clampNum(med, 10, 400, S.mount);
+    $('sMount').value = S.mount;
+    saveSettings();
+    addLog(`바닥 거리 보정: ${S.mount}cm (빈 수조에서 측정한 값)`);
+  });
+
+  $('btnCsv').addEventListener('click', () => {
+    if (!records.length) { addLog('저장할 기록이 없습니다.'); return; }
+    const head = 'time,level_cm,rate_cm_min,eta_min,state,soil_pct,gate_cmd\n';
+    const body = records.map(r => [
+      r.time,
+      r.level === null ? '' : r.level.toFixed(1),
+      r.rate === null ? '' : r.rate.toFixed(2),
+      r.eta === null ? '' : (r.eta === Infinity ? 'inf' : r.eta.toFixed(1)),
+      r.state, r.soil === null ? '' : r.soil, r.gate === null ? '' : r.gate,
+    ].join(',')).join('\n');
+    const blob = new Blob([head + body], { type: 'text/csv' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'mudflat_log_' + Date.now() + '.csv';
+    a.click();
+    addLog(`기록 ${records.length}줄 저장`);
+  });
+}
+
+// ===================== 시작 =====================
+loadSettingsToUI();
+$('sMount').addEventListener('change', () => { $('simNote'); });
+bindUI();
+buildScene();
+renderPills();
+setInterval(tick, 1000);
+tick();
+addLog('준비 완료. 연결하거나 시뮬레이션을 켜 보세요.');
+</script>
+</body>
+</html>
